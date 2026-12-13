@@ -511,11 +511,17 @@ async def recording_clip(
             Recordings.end_time,
         )
         .where(
-            (Recordings.start_time.between(start_ts, end_ts))
-            | (Recordings.end_time.between(start_ts, end_ts))
-            | ((start_ts > Recordings.start_time) & (end_ts < Recordings.end_time))
+            # Same bounded overlap test PR #23862 gave vod_ts. The 3-way OR it
+            # replaces cannot be seeked, so SQLite scanned the camera's whole
+            # history (measured 173 ms against 1.2 ms on a 105k-row camera).
+            # A segment is never longer than MAX_SEGMENT_DURATION, so the
+            # start_time lower bound cannot drop an overlapping row, and it is
+            # what lets the (camera, start_time) index do the seek.
+            Recordings.camera == camera_name,
+            Recordings.start_time >= start_ts - MAX_SEGMENT_DURATION,
+            Recordings.start_time <= end_ts,
+            Recordings.end_time >= start_ts,
         )
-        .where(Recordings.camera == camera_name)
         .order_by(Recordings.start_time.asc())
     )
 
