@@ -83,7 +83,8 @@ def remove_empty_directories(root: Path, paths: Iterable[Path]) -> None:
             except FileNotFoundError:
                 pass
             except OSError as e:
-                if e.errno == errno.ENOTEMPTY:
+                # ENOTDIR: the camera dir is a symlink to offloaded storage
+                if e.errno in (errno.ENOTEMPTY, errno.ENOTDIR):
                     continue
                 raise
 
