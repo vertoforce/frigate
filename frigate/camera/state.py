@@ -499,6 +499,12 @@ class CameraState:
                 for c in self.callbacks["end"]:
                     c(self.name, removed_obj, frame_name)
 
+        # early possible/confirmed zone signals (frigate/track/zone_signals.py)
+        if self.callbacks["zone_signals"]:
+            live_objects = [tracked_objects[id] for id in current_ids]
+            for c in self.callbacks["zone_signals"]:
+                c(self.name, frame_time, live_objects)
+
         # TODO: can i switch to looking this up and only changing when an event ends?
         # maintain best objects
         camera_activity: dict[str, Any] = {

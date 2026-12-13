@@ -43,6 +43,7 @@ from frigate.events.types import EventStateEnum, EventTypeEnum
 from frigate.models import Event, ReviewSegment, Timeline
 from frigate.ptz.autotrack import PtzAutoTrackerThread
 from frigate.track.tracked_object import TrackedObject
+from frigate.track.zone_signals import ZoneSignals, mqtt_connected
 from frigate.util.image import SharedMemoryFrameManager
 
 logger = logging.getLogger(__name__)
@@ -95,6 +96,11 @@ class TrackedObjectProcessor(threading.Thread):
 
         self.camera_activity: dict[str, dict[str, Any]] = {}
         self.ongoing_manual_events: dict[str, str] = {}
+        self.zone_signals = ZoneSignals(
+            self.dispatcher.publish,
+            config=self.config,
+            is_connected=lambda: mqtt_connected(self.dispatcher),
+        )
 
         # {
         #   'zone_name': {
@@ -241,6 +247,9 @@ class TrackedObjectProcessor(threading.Thread):
         camera_state.on("end", end)
         camera_state.on("snapshot", snapshot)
         camera_state.on("camera_activity", camera_activity)
+        # registered even when the feature is off, for the start-up reset
+        camera_state.on("end", self.zone_signals.object_ended)
+        camera_state.on("zone_signals", self.zone_signals.process)
         self.camera_states[camera] = camera_state
 
     def should_save_snapshot(
@@ -715,6 +724,7 @@ class TrackedObjectProcessor(threading.Thread):
 
                     camera_state.shutdown()
                     self.camera_states.pop(camera)
+                    self.zone_signals.forget_camera(camera)
                     self.camera_activity.pop(camera, None)
                     self.last_motion_detected.pop(camera, None)
 
@@ -832,6 +842,9 @@ class TrackedObjectProcessor(threading.Thread):
         # shut down camera states
         for state in self.camera_states.values():
             state.shutdown()
+
+        # turn off zone signal consumers (the dispatcher is stopped after us)
+        self.zone_signals.shutdown()
 
         self.requestor.stop()
         self.detection_publisher.stop()
