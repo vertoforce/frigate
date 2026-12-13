@@ -6,7 +6,9 @@ import logging
 import math
 import os
 import subprocess as sp
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path as FilePath
 from typing import Any
@@ -57,6 +59,55 @@ from frigate.util.object import create_empty_regions_grid
 
 logger = logging.getLogger(__name__)
 
+
+# keyframe lookups for VOD playlists read recording files; see vod_ts
+VOD_KEYFRAME_TIMEOUT_S = 3
+VOD_KEYFRAME_WORKERS = 4
+# without keyframe info, keep the requested clipFrom only when at least this
+# much of the clip is left (covers keyframe intervals up to 4 s)
+VOD_UNSNAPPED_MIN_REMAINING_MS = 4000
+_vod_keyframe_executor = ThreadPoolExecutor(
+    max_workers=VOD_KEYFRAME_WORKERS, thread_name_prefix="vod_keyframe"
+)
+_vod_keyframe_lock = threading.Lock()
+_vod_keyframe_inflight = 0
+
+
+def _vod_keyframe_done(_future) -> None:
+    global _vod_keyframe_inflight
+    with _vod_keyframe_lock:
+        _vod_keyframe_inflight -= 1
+
+
+async def _vod_keyframe_lookup(path: str, offset_ms: int) -> int | None:
+    """get_keyframe_before with a deadline; None when it cannot answer in time.
+
+    A read that hangs keeps its worker until the storage answers. Once every
+    worker is taken, new lookups return None at once instead of each waiting
+    out the deadline behind reads that will not finish.
+    """
+    global _vod_keyframe_inflight
+    with _vod_keyframe_lock:
+        if _vod_keyframe_inflight >= VOD_KEYFRAME_WORKERS:
+            logger.warning("VOD: keyframe lookups all busy, skipping %s", path)
+            return None
+        _vod_keyframe_inflight += 1
+
+    try:
+        future = _vod_keyframe_executor.submit(get_keyframe_before, path, offset_ms)
+    except BaseException:
+        _vod_keyframe_done(None)
+        raise
+    # counts down when the worker really finishes, not when we stop waiting
+    future.add_done_callback(_vod_keyframe_done)
+
+    try:
+        return await asyncio.wait_for(
+            asyncio.wrap_future(future), VOD_KEYFRAME_TIMEOUT_S
+        )
+    except asyncio.TimeoutError:
+        logger.warning("VOD: keyframe lookup timed out for %s", path)
+        return None
 
 router = APIRouter(tags=[Tags.media])
 
@@ -644,8 +695,11 @@ async def vod_ts(
             Recordings.end_time >= start_ts,
         )
         .order_by(Recordings.start_time.asc())
-        .iterator()
     )
+    # read every row before the first await below: the request middleware
+    # shares one DB connection on the event loop, and another request
+    # finishing while this one waits would close it under an open cursor
+    recordings = list(recordings)
 
     clips = []
     durations = []
@@ -685,7 +739,15 @@ async def vod_ts(
         # segment. Snap clipFrom back to the preceding keyframe so the
         # segment always starts with a decodable frame.
         if "clipFrom" in clip:
-            keyframe_ms = get_keyframe_before(recording.path, clip["clipFrom"])
+            # Runs off the event loop (the recording can sit on slow storage
+            # and a blocked loop stalls every other API request), on its own
+            # small pool with a deadline. If the lookup is late, fails, or the
+            # pool is already full of stuck reads, keep the requested clipFrom:
+            # playback then starts within one keyframe interval of the time
+            # asked for. Dropping clipFrom would start at the segment start
+            # and put the timeline up to a whole segment behind, so that is
+            # left for clips with only a short tail in the window.
+            keyframe_ms = await _vod_keyframe_lookup(recording.path, clip["clipFrom"])
             if keyframe_ms is not None:
                 gained = clip["clipFrom"] - keyframe_ms
                 clip["clipFrom"] = keyframe_ms
@@ -696,8 +758,16 @@ async def vod_ts(
                     recording.path,
                     duration,
                 )
+            elif duration >= VOD_UNSNAPPED_MIN_REMAINING_MS:
+                logger.debug(
+                    "VOD: no keyframe info for %s, keeping clipFrom %sms",
+                    recording.path,
+                    clip["clipFrom"],
+                )
             else:
-                # could not read keyframes, remove clipFrom to use full recording
+                # too little of the clip is left to be sure a keyframe follows
+                # clipFrom (nginx-vod moves it forward to the next one and can
+                # end up with an empty segment), so use the full recording
                 logger.debug(
                     "VOD: no keyframe info for %s, removing clipFrom to use full recording",
                     recording.path,

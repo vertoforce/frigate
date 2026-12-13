@@ -4,6 +4,7 @@ import datetime
 import errno
 import logging
 import os
+import struct
 import subprocess as sp
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -880,12 +881,209 @@ def sync_all_media(
     return results
 
 
+_MP4_CONTAINER_BOXES = (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts")
+
+
+def _mp4_boxes(data: bytes, start: int, end: int):
+    """Yield (type, body_start, body_end) for each box in data[start:end]."""
+    pos = start
+    while pos + 8 <= end:
+        size, box_type = struct.unpack(">I4s", data[pos : pos + 8])
+        header = 8
+        if size == 1:
+            if pos + 16 > end:
+                return
+            size = struct.unpack(">Q", data[pos + 8 : pos + 16])[0]
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            return
+        yield box_type, pos + header, pos + size
+        pos += size
+
+
+def _read_moov(path: str) -> bytes | None:
+    """Return the moov box body, reading only box headers and the moov itself."""
+    with open(path, "rb") as f:
+        file_size = os.fstat(f.fileno()).st_size
+        pos = 0
+        while pos + 8 <= file_size:
+            f.seek(pos)
+            head = f.read(16)
+            if len(head) < 8:
+                return None
+            size, box_type = struct.unpack(">I4s", head[:8])
+            header = 8
+            if size == 1:
+                if len(head) < 16:
+                    return None
+                size = struct.unpack(">Q", head[8:16])[0]
+                header = 16
+            elif size == 0:
+                size = file_size - pos
+            if size < header:
+                return None
+            if box_type == b"moov":
+                if pos + size > file_size or size > 64 * 1024 * 1024:
+                    return None
+                f.seek(pos + header)
+                body = f.read(size - header)
+                return body if len(body) == size - header else None
+            pos += size
+    return None
+
+
+def get_mp4_keyframe_times(path: str) -> list[float] | None:
+    """Keyframe presentation times (seconds) of the first video track.
+
+    Read from the mp4 sample tables (stss/stts/ctts/elst), so only the moov
+    box is read instead of every packet in the file. The times match what
+    `ffprobe -show_entries packet=pts_time,flags` prints for keyframes.
+    Returns None when the file is not a plain mp4 this parser understands,
+    so the caller can fall back to ffprobe.
+    """
+    try:
+        moov = _read_moov(path)
+        if moov is None:
+            return None
+
+        for box_type, t_start, t_end in _mp4_boxes(moov, 0, len(moov)):
+            if box_type != b"trak":
+                continue
+
+            boxes: dict[bytes, tuple[int, int]] = {}
+
+            def walk(start: int, end: int) -> None:
+                for inner_type, b_start, b_end in _mp4_boxes(moov, start, end):
+                    if inner_type in _MP4_CONTAINER_BOXES:
+                        walk(b_start, b_end)
+                    else:
+                        boxes.setdefault(inner_type, (b_start, b_end))
+
+            walk(t_start, t_end)
+
+            hdlr = boxes.get(b"hdlr")
+            if hdlr is None or moov[hdlr[0] + 8 : hdlr[0] + 12] != b"vide":
+                continue
+            if b"mdhd" not in boxes or b"stts" not in boxes:
+                return None
+
+            m = boxes[b"mdhd"][0]
+            timescale = struct.unpack(
+                ">I", moov[m + 20 : m + 24] if moov[m] == 1 else moov[m + 12 : m + 16]
+            )[0]
+            if timescale == 0:
+                return None
+
+            # media time that maps to presentation time 0 (first real edit)
+            media_start = 0
+            if b"elst" in boxes:
+                e = boxes[b"elst"][0]
+                version = moov[e]
+                count = struct.unpack(">I", moov[e + 4 : e + 8])[0]
+                pos = e + 8
+                real_edits = 0
+                for _ in range(count):
+                    if version == 1:
+                        _, media_time = struct.unpack(">Qq", moov[pos : pos + 16])
+                        pos += 20
+                    else:
+                        _, media_time = struct.unpack(">Ii", moov[pos : pos + 8])
+                        pos += 12
+                    if media_time < 0:
+                        # empty edit: the track starts late by its duration,
+                        # which this parser does not model
+                        return None
+                    real_edits += 1
+                    media_start = media_time
+                if real_edits > 1:
+                    return None  # unusual edit list, let ffprobe decide
+
+            s = boxes[b"stts"][0]
+            stts_count = struct.unpack(">I", moov[s + 4 : s + 8])[0]
+            stts = [
+                struct.unpack(">II", moov[s + 8 + i * 8 : s + 16 + i * 8])
+                for i in range(stts_count)
+            ]
+            sample_count = sum(count for count, _ in stts)
+
+            # a corrupt stts count would make the loop below run for minutes
+            # or allocate gigabytes: it must agree with the sample size table
+            # and stay under a cap no recording segment comes near
+            size_box = boxes.get(b"stsz") or boxes.get(b"stz2")
+            if size_box is None:
+                return None
+            declared = struct.unpack(">I", moov[size_box[0] + 8 : size_box[0] + 12])[0]
+            if sample_count != declared or sample_count > 1_000_000:
+                return None
+
+            ctts: list[tuple[int, int]] = []
+            if b"ctts" in boxes:
+                c = boxes[b"ctts"][0]
+                ctts_count = struct.unpack(">I", moov[c + 4 : c + 8])[0]
+                ctts = [
+                    struct.unpack(">Ii", moov[c + 8 + i * 8 : c + 16 + i * 8])
+                    for i in range(ctts_count)
+                ]
+
+            if b"stss" in boxes:
+                k = boxes[b"stss"][0]
+                sync_count = struct.unpack(">I", moov[k + 4 : k + 8])[0]
+                sync = set(
+                    struct.unpack(f">{sync_count}I", moov[k + 8 : k + 8 + 4 * sync_count])
+                )
+            else:
+                sync = None  # every sample is a sync sample
+
+            times: list[float] = []
+            dts = 0
+            sample = 0
+            ctts_idx = 0
+            ctts_left = ctts[0][0] if ctts else 0
+            for count, delta in stts:
+                for _ in range(count):
+                    sample += 1
+                    offset = 0
+                    if ctts:
+                        while ctts_left == 0 and ctts_idx + 1 < len(ctts):
+                            ctts_idx += 1
+                            ctts_left = ctts[ctts_idx][0]
+                        offset = ctts[ctts_idx][1]
+                        ctts_left -= 1
+                    if sync is None or sample in sync:
+                        times.append((dts + offset - media_start) / timescale)
+                    dts += delta
+
+            if sample_count == 0:
+                return None
+            return times
+    except (OSError, struct.error, IndexError, ValueError, MemoryError):
+        return None
+
+    return None
+
+
 def get_keyframe_before(path: str, offset_ms: int) -> int | None:
     """Get the timestamp (ms) of the last keyframe at or before offset_ms.
 
-    Uses ffprobe packet index to read keyframe positions from the mp4 file.
-    Returns None if ffprobe fails or no keyframe is found before the offset.
+    Reads the keyframe positions from the mp4 sample tables; falls back to the
+    ffprobe packet index when the file cannot be parsed that way.
+    Returns None if both fail or no keyframe is found before the offset.
     """
+    keyframes = get_mp4_keyframe_times(path)
+    if keyframes is not None:
+        offset_s = offset_ms / 1000.0
+        best_ms = None
+        for ts in sorted(keyframes):
+            # same rounding as ffprobe's 6-decimal pts_time
+            ts = float(f"{ts:.6f}")
+            if ts <= offset_s:
+                best_ms = int(ts * 1000)
+            else:
+                break
+        return best_ms
+
     try:
         result = sp.run(
             [

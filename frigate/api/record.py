@@ -284,7 +284,12 @@ async def no_recordings(
     scale = params.scale
 
     clauses = [
-        (Recordings.end_time >= after) & (Recordings.start_time <= before),
+        # the start_time lower bound changes no result (a segment is never
+        # longer than MAX_SEGMENT_DURATION) and lets the (camera, start_time)
+        # index seek instead of scanning each camera's history
+        (Recordings.start_time >= after - MAX_SEGMENT_DURATION)
+        & (Recordings.end_time >= after)
+        & (Recordings.start_time <= before),
         (Recordings.camera << camera_list),
     ]
 
