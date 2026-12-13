@@ -12,6 +12,7 @@ import {
 import CameraFeatureToggle from "@/components/dynamic/CameraFeatureToggle";
 import FilterSwitch from "@/components/filter/FilterSwitch";
 import LivePlayer from "@/components/player/LivePlayer";
+import MicPublisher from "@/components/player/MicPublisher";
 import { Button } from "@/components/ui/button";
 import { Drawer, DrawerContent, DrawerTrigger } from "@/components/ui/drawer";
 import {
@@ -367,10 +368,6 @@ export default function LiveCameraView({
   });
 
   const preferredLiveMode = useMemo(() => {
-    if (mic) {
-      return "webrtc";
-    }
-
     if (webRTC && isRestreamed) {
       return "webrtc";
     }
@@ -392,7 +389,7 @@ export default function LiveCameraView({
     }
 
     return "mse";
-  }, [lowBandwidth, mic, webRTC, isRestreamed]);
+  }, [lowBandwidth, webRTC, isRestreamed]);
 
   useKeyboardListener(["m", "Escape"], (key, modifiers) => {
     if (!modifiers.down) {
@@ -782,6 +779,9 @@ export default function LiveCameraView({
                   setFullResolution={setFullResolution}
                   onError={handleError}
                 />
+                {mic && preferredLiveMode != "webrtc" && (
+                  <MicPublisher streamName={streamName ?? ""} />
+                )}
               </div>
             </TransformComponent>
             {camera?.audio?.enabled_in_config &&
