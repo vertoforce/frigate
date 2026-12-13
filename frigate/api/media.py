@@ -177,6 +177,85 @@ async def camera_ptz_info(request: Request, camera_name: str):
         )
 
 
+def _render_latest_frame(
+    app: Any,
+    frame_processor: TrackedObjectProcessor,
+    camera_name: str,
+    camera_config: Any,
+    draw_options: dict[str, Any],
+    params: MediaLatestFrameQueryParams,
+    extension: Extension,
+    quality_params: list[int],
+) -> Response:
+    """Build the latest frame response (blocking: frame copy, resize, encode)."""
+    frame = frame_processor.get_current_frame(camera_name, draw_options)
+    retry_interval = float(camera_config.ffmpeg.retry_interval or 10)
+
+    is_offline = False
+    if frame is None or datetime.now().timestamp() > (
+        frame_processor.get_current_frame_time(camera_name) + retry_interval
+    ):
+        last_frame_time = frame_processor.get_current_frame_time(camera_name)
+        preview_path = get_most_recent_preview_frame(
+            camera_name, before=last_frame_time
+        )
+
+        if preview_path:
+            logger.debug(f"Using most recent preview frame for {camera_name}")
+            frame = cv2.imread(preview_path, cv2.IMREAD_UNCHANGED)
+
+            if frame is not None:
+                is_offline = True
+
+        if frame is None or not is_offline:
+            logger.debug(
+                f"No live or preview frame available for {camera_name}. Using error image."
+            )
+            if app.camera_error_image is None:
+                error_image = glob.glob(
+                    os.path.join(INSTALL_DIR, "frigate/images/camera-error.jpg")
+                )
+
+                if len(error_image) > 0:
+                    app.camera_error_image = cv2.imread(
+                        error_image[0], cv2.IMREAD_UNCHANGED
+                    )
+
+            frame = app.camera_error_image
+
+    height = int(params.height or str(frame.shape[0]))
+    width = int(height * frame.shape[1] / frame.shape[0])
+
+    if frame is None:
+        return JSONResponse(
+            content={"success": False, "message": "Unable to get valid frame"},
+            status_code=500,
+        )
+
+    if height < 1 or width < 1:
+        return JSONResponse(
+            content="Invalid height / width requested :: {} / {}".format(height, width),
+            status_code=400,
+        )
+
+    frame = cv2.resize(frame, dsize=(width, height), interpolation=cv2.INTER_AREA)
+
+    _, img = cv2.imencode(f".{extension.value}", frame, quality_params)
+
+    headers = {
+        "Cache-Control": "no-store" if not params.store else "private, max-age=60",
+    }
+
+    if is_offline:
+        headers["X-Frigate-Offline"] = "true"
+
+    return Response(
+        content=img.tobytes(),
+        media_type=extension.get_mime_type(),
+        headers=headers,
+    )
+
+
 @router.get(
     "/{camera_name}/latest.{extension}",
     dependencies=[Depends(require_camera_access)],
@@ -213,73 +292,19 @@ async def latest_frame(
 
     camera_config = request.app.frigate_config.cameras.get(camera_name)
     if camera_config is not None:
-        frame = frame_processor.get_current_frame(camera_name, draw_options)
-        retry_interval = float(camera_config.ffmpeg.retry_interval or 10)
-
-        is_offline = False
-        if frame is None or datetime.now().timestamp() > (
-            frame_processor.get_current_frame_time(camera_name) + retry_interval
-        ):
-            last_frame_time = frame_processor.get_current_frame_time(camera_name)
-            preview_path = get_most_recent_preview_frame(
-                camera_name, before=last_frame_time
-            )
-
-            if preview_path:
-                logger.debug(f"Using most recent preview frame for {camera_name}")
-                frame = cv2.imread(preview_path, cv2.IMREAD_UNCHANGED)
-
-                if frame is not None:
-                    is_offline = True
-
-            if frame is None or not is_offline:
-                logger.debug(
-                    f"No live or preview frame available for {camera_name}. Using error image."
-                )
-                if request.app.camera_error_image is None:
-                    error_image = glob.glob(
-                        os.path.join(INSTALL_DIR, "frigate/images/camera-error.jpg")
-                    )
-
-                    if len(error_image) > 0:
-                        request.app.camera_error_image = cv2.imread(
-                            error_image[0], cv2.IMREAD_UNCHANGED
-                        )
-
-                frame = request.app.camera_error_image
-
-        height = int(params.height or str(frame.shape[0]))
-        width = int(height * frame.shape[1] / frame.shape[0])
-
-        if frame is None:
-            return JSONResponse(
-                content={"success": False, "message": "Unable to get valid frame"},
-                status_code=500,
-            )
-
-        if height < 1 or width < 1:
-            return JSONResponse(
-                content="Invalid height / width requested :: {} / {}".format(
-                    height, width
-                ),
-                status_code=400,
-            )
-
-        frame = cv2.resize(frame, dsize=(width, height), interpolation=cv2.INTER_AREA)
-
-        _, img = cv2.imencode(f".{extension.value}", frame, quality_params)
-
-        headers = {
-            "Cache-Control": "no-store" if not params.store else "private, max-age=60",
-        }
-
-        if is_offline:
-            headers["X-Frigate-Offline"] = "true"
-
-        return Response(
-            content=img.tobytes(),
-            media_type=extension.get_mime_type(),
-            headers=headers,
+        # Local patch (2026-11-03): drawing, the preview fallback read, resize
+        # and encode ran on the event loop; run them in a worker thread so a
+        # busy dashboard cannot stall other requests.
+        return await asyncio.to_thread(
+            _render_latest_frame,
+            request.app,
+            frame_processor,
+            camera_name,
+            camera_config,
+            draw_options,
+            params,
+            extension,
+            quality_params,
         )
     elif (
         camera_name == "birdseye"
@@ -841,7 +866,11 @@ async def event_snapshot(
         snapshot_settings = _resolve_snapshot_settings(
             request.app.frigate_config.cameras[event.camera].snapshots, params
         )
-        jpg_bytes, frame_time = get_event_snapshot_bytes(
+        # Local patch (2026-11-03): reading the snapshot (often a symlink to
+        # the NAS) and re-encoding it ran on the event loop, so one slow NFS
+        # read stalled every request, including nginx's /auth subrequest.
+        jpg_bytes, frame_time = await asyncio.to_thread(
+            get_event_snapshot_bytes,
             event,
             ext="jpg",
             timestamp=snapshot_settings["timestamp"],
@@ -867,7 +896,8 @@ async def event_snapshot(
                         snapshot_settings = _resolve_snapshot_settings(
                             camera_state.camera_config.snapshots, params
                         )
-                        jpg_bytes, frame_time = tracked_obj.get_img_bytes(
+                        jpg_bytes, frame_time = await asyncio.to_thread(
+                            tracked_obj.get_img_bytes,
                             ext="jpg",
                             timestamp=snapshot_settings["timestamp"],
                             bounding_box=snapshot_settings["bounding_box"],
@@ -909,6 +939,35 @@ async def event_snapshot(
     )
 
 
+def _transcode_thumbnail(
+    thumbnail_bytes: bytes, extension: Extension, format: str
+) -> bytes:
+    """Decode a stored thumbnail and re-encode it in the requested format."""
+    img_as_np = np.frombuffer(thumbnail_bytes, dtype=np.uint8)
+    img = cv2.imdecode(img_as_np, flags=1)
+
+    # android notifications prefer a 2:1 ratio
+    if format == "android":
+        img = cv2.copyMakeBorder(
+            img,
+            0,
+            0,
+            int(img.shape[1] * 0.5),
+            int(img.shape[1] * 0.5),
+            cv2.BORDER_CONSTANT,
+            (0, 0, 0),
+        )
+
+    quality_params = None
+    if extension in (Extension.jpg, Extension.jpeg):
+        quality_params = [int(cv2.IMWRITE_JPEG_QUALITY), 70]
+    elif extension == Extension.webp:
+        quality_params = [int(cv2.IMWRITE_WEBP_QUALITY), 60]
+
+    _, encoded = cv2.imencode(f".{extension.value}", img, quality_params)
+    return encoded.tobytes()
+
+
 @router.get(
     "/events/{event_id}/thumbnail.{extension}",
 )
@@ -929,7 +988,9 @@ async def event_thumbnail(
         if event.end_time is not None:
             event_complete = True
 
-        thumbnail_bytes = get_event_thumbnail_bytes(event)
+        # Local patch (2026-11-03): file read and transcode run in a worker
+        # thread so they cannot stall the event loop.
+        thumbnail_bytes = await asyncio.to_thread(get_event_thumbnail_bytes, event)
     except DoesNotExist:
         thumbnail_bytes = None
 
@@ -955,29 +1016,9 @@ async def event_thumbnail(
             status_code=404,
         )
 
-    img_as_np = np.frombuffer(thumbnail_bytes, dtype=np.uint8)
-    img = cv2.imdecode(img_as_np, flags=1)
-
-    # android notifications prefer a 2:1 ratio
-    if format == "android":
-        img = cv2.copyMakeBorder(
-            img,
-            0,
-            0,
-            int(img.shape[1] * 0.5),
-            int(img.shape[1] * 0.5),
-            cv2.BORDER_CONSTANT,
-            (0, 0, 0),
-        )
-
-    quality_params = None
-    if extension in (Extension.jpg, Extension.jpeg):
-        quality_params = [int(cv2.IMWRITE_JPEG_QUALITY), 70]
-    elif extension == Extension.webp:
-        quality_params = [int(cv2.IMWRITE_WEBP_QUALITY), 60]
-
-    _, encoded = cv2.imencode(f".{extension.value}", img, quality_params)
-    thumbnail_bytes = encoded.tobytes()
+    thumbnail_bytes = await asyncio.to_thread(
+        _transcode_thumbnail, thumbnail_bytes, extension, format
+    )
 
     return Response(
         thumbnail_bytes,
@@ -1142,6 +1183,47 @@ def clear_region_grid(request: Request, camera_name: str):
     )
 
 
+def _load_clean_snapshot_webp(event: Event) -> bytes | JSONResponse:
+    """Read or encode an event's clean snapshot as webp (blocking file I/O)."""
+    image_path, is_clean_snapshot = get_event_snapshot_path(event, clean_only=True)
+    if not is_clean_snapshot or image_path is None:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Clean snapshot not available",
+            },
+            status_code=404,
+        )
+
+    if image_path.endswith(".webp"):
+        with open(image_path, "rb") as image_file:
+            return image_file.read()
+
+    image = load_event_snapshot_image(event, clean_only=True)[0]
+    if image is None:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Unable to load clean snapshot for event",
+            },
+            status_code=400,
+        )
+
+    ret, webp_data = cv2.imencode(
+        ".webp", image, get_image_quality_params("webp", None)
+    )
+    if not ret:
+        return JSONResponse(
+            content={
+                "success": False,
+                "message": "Unable to convert snapshot to webp",
+            },
+            status_code=400,
+        )
+
+    return webp_data.tobytes()
+
+
 @router.get(
     "/events/{event_id}/snapshot-clean.webp",
 )
@@ -1188,46 +1270,11 @@ async def event_snapshot_clean(request: Request, event_id: str, download: bool =
             content={"success": False, "message": "Event not found"}, status_code=404
         )
     if webp_bytes is None:
+        # Local patch (2026-11-03): the clean snapshot is usually a symlink to
+        # the NAS. Reading and encoding it on the event loop stalled every
+        # request while NFS was slow, so do it in a worker thread.
         try:
-            image_path, is_clean_snapshot = get_event_snapshot_path(
-                event, clean_only=True
-            )
-            if not is_clean_snapshot or image_path is None:
-                return JSONResponse(
-                    content={
-                        "success": False,
-                        "message": "Clean snapshot not available",
-                    },
-                    status_code=404,
-                )
-
-            if image_path.endswith(".webp"):
-                with open(image_path, "rb") as image_file:
-                    webp_bytes = image_file.read()
-            else:
-                image = load_event_snapshot_image(event, clean_only=True)[0]
-                if image is None:
-                    return JSONResponse(
-                        content={
-                            "success": False,
-                            "message": "Unable to load clean snapshot for event",
-                        },
-                        status_code=400,
-                    )
-
-                ret, webp_data = cv2.imencode(
-                    ".webp", image, get_image_quality_params("webp", None)
-                )
-                if not ret:
-                    return JSONResponse(
-                        content={
-                            "success": False,
-                            "message": "Unable to convert snapshot to webp",
-                        },
-                        status_code=400,
-                    )
-
-                webp_bytes = webp_data.tobytes()
+            webp_bytes = await asyncio.to_thread(_load_clean_snapshot_webp, event)
         except Exception:
             logger.error(f"Unable to load clean snapshot for event: {event.id}")
             return JSONResponse(
@@ -1237,6 +1284,9 @@ async def event_snapshot_clean(request: Request, event_id: str, download: bool =
                 },
                 status_code=400,
             )
+
+        if isinstance(webp_bytes, JSONResponse):
+            return webp_bytes
 
     headers = {
         "Content-Type": "image/webp",
