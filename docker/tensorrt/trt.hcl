@@ -90,6 +90,36 @@ target "tensorrt" {
   }
   target = "frigate-tensorrt"
   inherits = ["_build_args"]
+  # No cache_from/cache_to: the default `docker` buildx driver rejects
+  # type=local caches. It reuses its own local layer cache instead.
+}
+
+# Cache anchor: build and tag the heavy stages explicitly. Run `make
+# deps-cache` after requirements*.txt or build scripts change. The tags keep
+# those layers from being pruned, so the next `tensorrt` bake finds them in
+# the local layer cache (there is no cache_from).
+target "deps-cache" {
+  dockerfile = "docker/main/Dockerfile"
+  target = "deps"
+  inherits = ["_build_args"]
+  tags = ["frigate-cache:deps"]
+  output = ["type=docker"]
+}
+
+target "trt-wheels-cache" {
+  dockerfile = "docker/tensorrt/Dockerfile.${ARCH}"
+  context = "."
+  contexts = {
+    wheels = "target:wheels"
+  }
+  target = "trt-wheels"
+  inherits = ["_build_args"]
+  tags = ["frigate-cache:trt-wheels"]
+  output = ["type=docker"]
+}
+
+group "deps-cache-all" {
+  targets = ["deps-cache", "trt-wheels-cache"]
 }
 
 target "devcontainer-trt" {
