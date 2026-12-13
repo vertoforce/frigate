@@ -30,6 +30,17 @@ from frigate.util.velocity import calculate_real_world_speed
 logger = logging.getLogger(__name__)
 
 
+# Local patch: widen the event thumbnail crop via env var. Upstream hardcodes
+# multiplier=1.1 (essentially the raw bbox), which is unreadable at 4K where
+# the bbox is a tiny slice of the frame. Default stays at upstream's 1.1;
+# docker-compose.yml sets FRIGATE_THUMBNAIL_CROP_MULTIPLIER=2.5 in prod.
+# calculate_region clamps to the frame edges, so large values are safe.
+# Applies to all cameras and only to new events.
+THUMBNAIL_CROP_MULTIPLIER = float(
+    os.environ.get("FRIGATE_THUMBNAIL_CROP_MULTIPLIER", "1.1")
+)
+
+
 # In most cases objects that loiter in a loitering zone should alert,
 # but can still be expected to stay stationary for extended periods of time
 # (ex: car loitering on the street vs when a known person parks on the street)
@@ -501,6 +512,7 @@ class TrackedObject:
             timestamp=timestamp,
             bounding_box=bounding_box,
             crop=crop,
+            crop_multiplier=THUMBNAIL_CROP_MULTIPLIER,
             height=height,
             quality=quality,
             label=self.obj_data["label"],
